@@ -34,6 +34,7 @@ import { audioEngine } from '../lib/audio';
 interface JarvisDrawViewProps {
   handsRef: React.MutableRefObject<HandFrame[]>;
   airCursorRef: React.MutableRefObject<AirCursorState>;
+  onDetectFrame?: (now: number) => void;
   resetSignal: number;
   cameraActive: boolean;
 }
@@ -58,10 +59,14 @@ const _plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 const _raycaster = new THREE.Raycaster();
 const _ndc = new THREE.Vector2();
 const _hit = new THREE.Vector3();
+const _camDir = new THREE.Vector3();
+const _negCamDir = new THREE.Vector3();
+const _origin = new THREE.Vector3(0, 0, 0);
 
 export const JarvisDrawView: React.FC<JarvisDrawViewProps> = ({
   handsRef,
   airCursorRef,
+  onDetectFrame,
   resetSignal,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -225,9 +230,9 @@ export const JarvisDrawView: React.FC<JarvisDrawViewProps> = ({
     let prevMidY: number | null = null;
 
     const projectScreenToWorkPlane = (nx: number, ny: number, zDepth: number, out: THREE.Vector3) => {
-      const camDir = new THREE.Vector3();
-      camera.getWorldDirection(camDir);
-      _plane.setFromNormalAndCoplanarPoint(camDir.clone().negate(), new THREE.Vector3(0, 0, 0));
+      camera.getWorldDirection(_camDir);
+      _negCamDir.copy(_camDir).negate();
+      _plane.setFromNormalAndCoplanarPoint(_negCamDir, _origin);
       _ndc.set(nx * 2 - 1, -(ny * 2 - 1));
       _raycaster.setFromCamera(_ndc, camera);
       const ok = _raycaster.ray.intersectPlane(_plane, out);
@@ -235,7 +240,7 @@ export const JarvisDrawView: React.FC<JarvisDrawViewProps> = ({
         out.set((nx - 0.5) * 8, (0.5 - ny) * 5, 0);
       }
       // Subtle Z-depth relief from landmark Z or finger spread
-      out.addScaledVector(camDir, zDepth);
+      out.addScaledVector(_camDir, zDepth);
       out.x = THREE.MathUtils.clamp(out.x, -8, 8);
       out.y = THREE.MathUtils.clamp(out.y, -5.5, 5.5);
       out.z = THREE.MathUtils.clamp(out.z, -5.5, 5.5);
@@ -402,8 +407,9 @@ export const JarvisDrawView: React.FC<JarvisDrawViewProps> = ({
       frameId = window.setTimeout(poll, 5);
     };
 
-    const tick = () => {
+    const tick = (now = performance.now()) => {
       if (disposed) return;
+      if (onDetectFrame) onDetectFrame(now);
 
       const hands = handsRef.current.filter((h) => !h.isDemo);
       const hoveringUi = airCursorRef.current.hoveringUi;

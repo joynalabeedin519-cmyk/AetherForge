@@ -12,6 +12,7 @@ import { audioEngine } from '../lib/audio';
 interface AirFightViewProps {
   handsRef: React.MutableRefObject<HandFrame[]>;
   airCursorRef: React.MutableRefObject<AirCursorState>;
+  onDetectFrame?: (now: number) => void;
   resetSignal: number;
   cameraActive: boolean;
 }
@@ -111,6 +112,7 @@ const EMPTY_ANALYSIS = analyzeCombatDrawing([], 'A');
 export const AirFightView: React.FC<AirFightViewProps> = ({
   handsRef,
   airCursorRef,
+  onDetectFrame,
   resetSignal,
 }) => {
   const drawCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -301,22 +303,27 @@ export const AirFightView: React.FC<AirFightViewProps> = ({
   useEffect(() => {
     const canvas = drawCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx =
+      canvas.getContext('2d', { desynchronized: true }) || canvas.getContext('2d');
     if (!ctx) return;
 
     let rafId = 0;
+    let viewW = window.innerWidth;
+    let viewH = window.innerHeight;
 
     const resize = () => {
-      const maxDpr = window.innerWidth < 900 ? 1.3 : 1.75;
+      viewW = window.innerWidth;
+      viewH = window.innerHeight;
+      const maxDpr = viewW < 900 ? 1.3 : 1.75;
       const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-      canvas.width = Math.floor(window.innerWidth * dpr);
-      canvas.height = Math.floor(window.innerHeight * dpr);
-      canvas.style.width = `${window.innerWidth}px`;
-      canvas.style.height = `${window.innerHeight}px`;
+      canvas.width = Math.floor(viewW * dpr);
+      canvas.height = Math.floor(viewH * dpr);
+      canvas.style.width = `${viewW}px`;
+      canvas.style.height = `${viewH}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
     resize();
-    window.addEventListener('resize', resize);
+    window.addEventListener('resize', resize, { passive: true });
 
     const drawStrokeList = (strokes: Vec2[][], color: string, core: string, w: number, h: number) => {
       ctx.lineCap = 'round';
@@ -348,10 +355,11 @@ export const AirFightView: React.FC<AirFightViewProps> = ({
       ctx.globalAlpha = 1;
     };
 
-    const loop = () => {
+    const loop = (now: number) => {
       rafId = requestAnimationFrame(loop);
-      const w = window.innerWidth;
-      const h = window.innerHeight;
+      if (onDetectFrame) onDetectFrame(now);
+      const w = viewW;
+      const h = viewH;
       ctx.clearRect(0, 0, w, h);
 
       if (phaseRef.current !== 'draw') return;
@@ -540,8 +548,9 @@ export const AirFightView: React.FC<AirFightViewProps> = ({
       frameId = window.setTimeout(poll, 5);
     };
 
-    const tick = () => {
+    const tick = (now = performance.now()) => {
       if (disposed) return;
+      if (onDetectFrame) onDetectFrame(now);
       const dt = Math.min(0.05, Math.max(0.004, clock.getDelta()));
       const elapsed = clock.elapsedTime;
       const uA = unitsRef.current.A;

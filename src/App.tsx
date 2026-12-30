@@ -31,13 +31,15 @@ export default function App() {
     cameraEnabled: false,
     audioEnabled: true,
     mirror: true,
-    smoothing: 0.06,
+    smoothing: 0,
     demoMode: false,
   });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const trackerRef = useRef<SharedHandTracker | null>(null);
+  const videoSeqRef = useRef<number>(-1);
+  const rvfcIdRef = useRef<number | null>(null);
   const handsRef = useRef<HandFrame[]>([]);
   const airCursorRef = useRef<AirCursorState>({
     hoveringUi: false,
@@ -68,7 +70,19 @@ export default function App() {
     };
   }, []);
 
+  const cancelVideoFrameLoop = useCallback(() => {
+    const vid = videoRef.current as (HTMLVideoElement & {
+      cancelVideoFrameCallback?: (id: number) => void;
+    }) | null;
+    if (rvfcIdRef.current !== null && vid?.cancelVideoFrameCallback) {
+      vid.cancelVideoFrameCallback(rvfcIdRef.current);
+    }
+    rvfcIdRef.current = null;
+    videoSeqRef.current = -1;
+  }, []);
+
   const stopCamera = useCallback(() => {
+    cancelVideoFrameLoop();
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -76,8 +90,9 @@ export default function App() {
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    trackerRef.current?.resetFrameCache();
     handsRef.current = [];
-  }, []);
+  }, [cancelVideoFrameLoop]);
 
   const startCamera = useCallback(async () => {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -87,26 +102,70 @@ export default function App() {
 
     setCameraBusy(true);
     try {
+      // Warm up MediaPipe WASM/model IN PARALLEL with camera permission & stream startup!
+      if (!trackerRef.current) {
+        trackerRef.current = new SharedHandTracker();
+      }
+      trackerRef.current.setViewportSize(window.innerWidth, window.innerHeight);
+      const initPromise = trackerRef.current.init();
+
       const isMobile =
         /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth < 900;
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: 'user',
-          width: { ideal: isMobile ? 480 : 640 },
-          height: { ideal: isMobile ? 360 : 480 },
+          width: { ideal: isMobile ? 384 : 640, max: isMobile ? 640 : 1280 },
+          height: { ideal: isMobile ? 288 : 480, max: isMobile ? 480 : 720 },
           frameRate: { ideal: 60, min: 24 },
         },
         audio: false,
       });
       streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
+
+      // Hint continuous autofocus / auto-exposure / white-balance on supported mobile cameras
+      const track = stream.getVideoTracks()[0];
+      if (track && typeof track.getCapabilities === 'function') {
+        try {
+          const caps = track.getCapabilities() as MediaTrackCapabilities & {
+            focusMode?: string[];
+            exposureMode?: string[];
+            whiteBalanceMode?: string[];
+          };
+          const advanced: Record<string, string> = {};
+          if (caps.focusMode?.includes('continuous')) advanced.focusMode = 'continuous';
+          if (caps.exposureMode?.includes('continuous')) advanced.exposureMode = 'continuous';
+          if (caps.whiteBalanceMode?.includes('continuous')) advanced.whiteBalanceMode = 'continuous';
+          if (Object.keys(advanced).length > 0) {
+            await track.applyConstraints({
+              advanced: [advanced as MediaTrackConstraintSet],
+            });
+          }
+        } catch {
+          // Ignore unsupported camera constraints gracefully
+        }
       }
-      if (!trackerRef.current) {
-        trackerRef.current = new SharedHandTracker();
+
+      const vid = videoRef.current as (HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: (now: number, metadata: { presentedFrames?: number }) => void) => number;
+      }) | null;
+      if (vid) {
+        vid.srcObject = stream;
+        await vid.play();
+        if (typeof vid.requestVideoFrameCallback === 'function') {
+          let seq = 0;
+          const onVideoFrame = () => {
+            seq += 1;
+            videoSeqRef.current = seq;
+            rvfcIdRef.current = vid.requestVideoFrameCallback!(onVideoFrame);
+          };
+          rvfcIdRef.current = vid.requestVideoFrameCallback(onVideoFrame);
+        } else {
+          videoSeqRef.current = -1;
+        }
       }
-      await trackerRef.current.init();
+
+      await initPromise;
+      trackerRef.current.resetFrameCache();
       setSettings((prev) => ({ ...prev, cameraEnabled: true }));
     } catch {
       stopCamera();
@@ -126,17 +185,32 @@ export default function App() {
     await startCamera();
   }, [startCamera, stopCamera]);
 
+  // Keep tracker viewport transform size cached (no per-frame innerWidth/innerHeight reads)
+  useEffect(() => {
+    const onResize = () => {
+      trackerRef.current?.setViewportSize(window.innerWidth, window.innerHeight);
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   // Auto-request selfie camera on load so face & both hands appear directly in AR
   useEffect(() => {
     startCamera();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Direct synchronous detection called inside HandOverlayCanvas's exact same rAF tick (ZERO 1-frame lag!)
+  // Idempotent synchronous detection callable from ANY view's rAF tick (ZERO 1-frame lag across views!)
   const detectHandsFrame = useCallback((now: number) => {
     const s = settingsRef.current;
     if (s.cameraEnabled && trackerRef.current && videoRef.current) {
-      handsRef.current = trackerRef.current.detect(videoRef.current, now, s.mirror, s.smoothing);
+      handsRef.current = trackerRef.current.detect(
+        videoRef.current,
+        now,
+        s.mirror,
+        s.smoothing,
+        videoSeqRef.current >= 0 ? videoSeqRef.current : undefined
+      );
     } else {
       handsRef.current = [];
     }
@@ -157,7 +231,7 @@ export default function App() {
         playsInline
         muted
         autoPlay
-        className={`fixed inset-0 w-full h-full object-cover pointer-events-none transition-opacity duration-200 ${
+        className={`fixed inset-0 w-full h-full object-cover pointer-events-none will-change-transform [transform:translateZ(0)] transition-opacity duration-200 ${
           settings.cameraEnabled ? 'opacity-100' : 'opacity-0'
         } ${settings.mirror ? '-scale-x-100' : ''}`}
       />
@@ -184,6 +258,7 @@ export default function App() {
             <AirGuitarView
               handsRef={handsRef}
               airCursorRef={airCursorRef}
+              onDetectFrame={detectHandsFrame}
               resetSignal={resetSignal}
             />
           )}
@@ -191,6 +266,7 @@ export default function App() {
             <JarvisDrawView
               handsRef={handsRef}
               airCursorRef={airCursorRef}
+              onDetectFrame={detectHandsFrame}
               resetSignal={resetSignal}
               cameraActive={settings.cameraEnabled}
             />
@@ -199,6 +275,7 @@ export default function App() {
             <AirFightView
               handsRef={handsRef}
               airCursorRef={airCursorRef}
+              onDetectFrame={detectHandsFrame}
               resetSignal={resetSignal}
               cameraActive={settings.cameraEnabled}
             />

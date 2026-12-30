@@ -21,11 +21,13 @@ interface HandOverlayCanvasProps {
 const DWELL_MS = 460;
 const CLICK_COOLDOWN_MS = 600;
 const UI_FINGER_TIPS = [8, 12, 16, 20, 4];
+const INNER_JOINTS = [1, 2, 3, 6, 7, 10, 11, 14, 15, 18, 19];
+const KNUCKLES = [5, 9, 13, 17];
+const OTHER_TIPS = [12, 16, 20];
+const TWO_PI = Math.PI * 2;
 
 /**
- * Clean, uncluttered emerald hand-tracking overlay + global hands-free air button selector.
- * Hovering an index finger over ANY button fills a sleek circular ring and clicks it automatically
- * (or tap quickly with thumb+index pinch) — zero touching the phone screen needed!
+ * Zero-latency batched emerald hand-tracking overlay + zone-culled hands-free air button selector.
  */
 export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
   handsRef,
@@ -39,7 +41,9 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
     if (!active) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    // Request low-latency desynchronized buffer on supported mobile browsers (Chrome Android, etc.)
+    const ctx =
+      canvas.getContext('2d', { desynchronized: true }) || canvas.getContext('2d');
     if (!ctx) return;
 
     let rafId = 0;
@@ -48,6 +52,8 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
     let lastClickMs = 0;
     let prevPointerPinch = false;
     let lastHitTestMs = 0;
+    let lastZoneCacheMs = -1000;
+    let cachedZones: DOMRect[] = [];
     let scrollEl: HTMLElement | null = null;
     let isDraggingScroll = false;
     let lastScrollX = 0;
@@ -57,6 +63,8 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
     let activeCursorTipIdx = 8;
     let cursorX = 0;
     let cursorY = 0;
+    let viewW = window.innerWidth;
+    let viewH = window.innerHeight;
 
     const clearBtnHighlight = (btn: HTMLButtonElement | null) => {
       if (!btn) return;
@@ -64,17 +72,49 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
       btn.style.removeProperty('transform');
     };
 
+    const refreshUiZones = () => {
+      const nodes = document.querySelectorAll('button, [data-air-scroll]');
+      const rects: DOMRect[] = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i] as HTMLElement;
+        if (el.offsetParent === null) continue;
+        if (el.tagName === 'BUTTON' && (el as HTMLButtonElement).disabled) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) rects.push(r);
+      }
+      cachedZones = rects;
+    };
+
+    const isInsideAnyUiZone = (px: number, py: number): boolean => {
+      const pad = 10;
+      for (let i = 0; i < cachedZones.length; i++) {
+        const r = cachedZones[i];
+        if (
+          px >= r.left - pad &&
+          px <= r.right + pad &&
+          py >= r.top - pad &&
+          py <= r.bottom + pad
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const resize = () => {
-      const maxDpr = window.innerWidth < 900 ? 1.35 : 1.75;
+      viewW = window.innerWidth;
+      viewH = window.innerHeight;
+      const maxDpr = viewW < 900 ? 1.35 : 1.75;
       const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-      canvas.width = Math.floor(window.innerWidth * dpr);
-      canvas.height = Math.floor(window.innerHeight * dpr);
-      canvas.style.width = `${window.innerWidth}px`;
-      canvas.style.height = `${window.innerHeight}px`;
+      canvas.width = Math.floor(viewW * dpr);
+      canvas.height = Math.floor(viewH * dpr);
+      canvas.style.width = `${viewW}px`;
+      canvas.style.height = `${viewH}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      lastZoneCacheMs = -1000;
     };
     resize();
-    window.addEventListener('resize', resize);
+    window.addEventListener('resize', resize, { passive: true });
 
     const findTargetsAt = (
       px: number,
@@ -83,8 +123,8 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
       const els = document.elementsFromPoint(px, py);
       let btn: HTMLButtonElement | null = null;
       let scroller: HTMLElement | null = null;
-      for (const el of els) {
-        const htmlEl = el as HTMLElement;
+      for (let i = 0; i < els.length; i++) {
+        const htmlEl = els[i] as HTMLElement;
         if (!btn) {
           const b = htmlEl.closest?.('button') as HTMLButtonElement | null;
           if (b && !b.disabled && b.offsetParent !== null) {
@@ -109,8 +149,8 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
 
       const dt = Math.min(0.05, Math.max(0.006, (now - lastFrameMs) / 1000));
       lastFrameMs = now;
-      const w = window.innerWidth;
-      const h = window.innerHeight;
+      const w = viewW;
+      const h = viewH;
       ctx.clearRect(0, 0, w, h);
 
       const hands = handsRef.current;
@@ -122,7 +162,12 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
       let dwellProgress = 0;
 
       if (validCount > 0) {
-        // Throttle DOM hit-testing (~30Hz) while checking ALL fingertips on BOTH hands!
+        if (now - lastZoneCacheMs >= 180) {
+          lastZoneCacheMs = now;
+          refreshUiZones();
+        }
+
+        // Zone-culled hit-testing (~30Hz): skips expensive elementsFromPoint when hands are in open air!
         if (now - lastHitTestMs >= 32) {
           lastHitTestMs = now;
           let matchedBtn: HTMLButtonElement | null = null;
@@ -138,6 +183,8 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
               const pt = hf.landmarks[tipIdx];
               const px = pt.x * w;
               const py = pt.y * h;
+              if (!isInsideAnyUiZone(px, py)) continue;
+
               const found = findTargetsAt(px, py);
               if (found.btn) {
                 matchedBtn = found.btn;
@@ -171,11 +218,25 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
         }
 
         // Update exact live screen coordinates of whichever finger on EITHER hand is touching UI
-        const pointerHand =
-          (activeCursorHand &&
-            hands.find((hf) => hf.handedness === activeCursorHand!.handedness && hf.landmarks.length >= 21)) ||
-          hands.find((hf) => !hf.isDemo && hf.landmarks.length >= 21) ||
-          null;
+        let pointerHand: HandFrame | null = null;
+        if (activeCursorHand) {
+          for (let i = 0; i < hands.length; i++) {
+            const hf = hands[i];
+            if (hf.handedness === activeCursorHand.handedness && hf.landmarks.length >= 21) {
+              pointerHand = hf;
+              break;
+            }
+          }
+        }
+        if (!pointerHand) {
+          for (let i = 0; i < hands.length; i++) {
+            const hf = hands[i];
+            if (!hf.isDemo && hf.landmarks.length >= 21) {
+              pointerHand = hf;
+              break;
+            }
+          }
+        }
 
         if (pointerHand) {
           const tipPt = pointerHand.landmarks[activeCursorTipIdx] || pointerHand.indexTip;
@@ -196,7 +257,7 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
               } else {
                 const dx = cursorX - lastScrollX;
                 const dy = cursorY - lastScrollY;
-                if (Math.hypot(dx, dy) > 4) {
+                if (dx * dx + dy * dy > 16) {
                   if (axis === 'x' || axis === 'both') scrollEl.scrollLeft -= dx * 1.45;
                   if (axis === 'y' || axis === 'both') scrollEl.scrollTop -= dy * 1.55;
                   scrollingActive = true;
@@ -232,6 +293,7 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
               lastClickMs = now;
               hoverStartMs = now + 260;
               dwellProgress = 0;
+              lastZoneCacheMs = -1000;
               audioEngine.unlock();
               audioEngine.playDrawBlip(0.85, true);
               hoveredBtn.click();
@@ -257,16 +319,15 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
 
       if (validCount === 0) return;
 
-      // Draw bold, crisp, unmistakable emerald hand anatomy on both hands (zero shadowBlur for fast mobile FPS!)
-      for (const hand of hands) {
-        const lm = hand.landmarks;
-        if (lm.length < 21) continue;
-        ctx.save();
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
+      // Ultra-fast BATCHED Canvas 2D hand rendering (zero shadowBlur, ~18 draw calls total for both hands!)
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
 
-        // Subtle translucent palm silhouette so the hand shape reads instantly over any background
-        ctx.beginPath();
+      // Pass 1: Translucent palm silhouette fill for both hands
+      ctx.beginPath();
+      for (let i = 0; i < hands.length; i++) {
+        const lm = hands[i].landmarks;
+        if (lm.length < 21) continue;
         ctx.moveTo(lm[0].x * w, lm[0].y * h);
         ctx.lineTo(lm[1].x * w, lm[1].y * h);
         ctx.lineTo(lm[2].x * w, lm[2].y * h);
@@ -275,157 +336,255 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
         ctx.lineTo(lm[13].x * w, lm[13].y * h);
         ctx.lineTo(lm[17].x * w, lm[17].y * h);
         ctx.closePath();
-        ctx.fillStyle = 'rgba(16, 185, 129, 0.11)';
-        ctx.fill();
+      }
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.11)';
+      ctx.fill();
 
-        // Dual-pass bold luminous skeleton bones (outer emerald + crisp inner highlight)
-        ctx.beginPath();
-        for (const [a, b] of HAND_CONNECTIONS) {
-          ctx.moveTo(lm[a].x * w, lm[a].y * h);
-          ctx.lineTo(lm[b].x * w, lm[b].y * h);
+      // Pass 2: Dual-pass bold skeleton bones (all hands batched in 2 strokes!)
+      ctx.beginPath();
+      for (let i = 0; i < hands.length; i++) {
+        const lm = hands[i].landmarks;
+        if (lm.length < 21) continue;
+        for (let c = 0; c < HAND_CONNECTIONS.length; c++) {
+          const pair = HAND_CONNECTIONS[c];
+          ctx.moveTo(lm[pair[0]].x * w, lm[pair[0]].y * h);
+          ctx.lineTo(lm[pair[1]].x * w, lm[pair[1]].y * h);
         }
-        ctx.strokeStyle = 'rgba(16, 185, 129, 0.72)';
-        ctx.lineWidth = 4.0;
-        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(16, 185, 129, 0.74)';
+      ctx.lineWidth = 4.0;
+      ctx.stroke();
 
-        ctx.strokeStyle = 'rgba(167, 243, 208, 0.90)';
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
+      ctx.strokeStyle = 'rgba(167, 243, 208, 0.92)';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
 
-        // Bold high-contrast wrist marker
+      // Pass 3: Dark backing circles for wrist + knuckles + inner joints + tips
+      ctx.beginPath();
+      for (let i = 0; i < hands.length; i++) {
+        const hand = hands[i];
+        const lm = hand.landmarks;
+        if (lm.length < 21) continue;
+        // Wrist
         const wx = lm[0].x * w;
         const wy = lm[0].y * h;
+        ctx.moveTo(wx + 7.0, wy);
+        ctx.arc(wx, wy, 7.0, 0, TWO_PI);
+        // Inner joints
+        for (let j = 0; j < INNER_JOINTS.length; j++) {
+          const p = lm[INNER_JOINTS[j]];
+          const px = p.x * w;
+          const py = p.y * h;
+          ctx.moveTo(px + 4.2, py);
+          ctx.arc(px, py, 4.2, 0, TWO_PI);
+        }
+        // Knuckles
+        for (let j = 0; j < KNUCKLES.length; j++) {
+          const p = lm[KNUCKLES[j]];
+          const px = p.x * w;
+          const py = p.y * h;
+          ctx.moveTo(px + 5.2, py);
+          ctx.arc(px, py, 5.2, 0, TWO_PI);
+        }
+        // Middle, Ring, Pinky tips
+        for (let j = 0; j < OTHER_TIPS.length; j++) {
+          const p = lm[OTHER_TIPS[j]];
+          const px = p.x * w;
+          const py = p.y * h;
+          ctx.moveTo(px + 7.6, py);
+          ctx.arc(px, py, 7.6, 0, TWO_PI);
+        }
+        // Thumb & Index active tips
+        const tr = hand.isPinching ? 10.5 : 8.8;
+        const tx = lm[4].x * w;
+        const ty = lm[4].y * h;
+        ctx.moveTo(tx + tr, ty);
+        ctx.arc(tx, ty, tr, 0, TWO_PI);
+
+        const ir = hand.isPinching ? 11.2 : 9.4;
+        const ix = lm[8].x * w;
+        const iy = lm[8].y * h;
+        ctx.moveTo(ix + ir, iy);
+        ctx.arc(ix, iy, ir, 0, TWO_PI);
+      }
+      ctx.fillStyle = 'rgba(9, 9, 11, 0.80)';
+      ctx.fill();
+
+      // Pass 4: Emerald rings for wrist + inner joints + other tips
+      ctx.beginPath();
+      for (let i = 0; i < hands.length; i++) {
+        const lm = hands[i].landmarks;
+        if (lm.length < 21) continue;
+        const wx = lm[0].x * w;
+        const wy = lm[0].y * h;
+        ctx.moveTo(wx + 7.0, wy);
+        ctx.arc(wx, wy, 7.0, 0, TWO_PI);
+        for (let j = 0; j < INNER_JOINTS.length; j++) {
+          const p = lm[INNER_JOINTS[j]];
+          const px = p.x * w;
+          const py = p.y * h;
+          ctx.moveTo(px + 4.2, py);
+          ctx.arc(px, py, 4.2, 0, TWO_PI);
+        }
+        for (let j = 0; j < OTHER_TIPS.length; j++) {
+          const p = lm[OTHER_TIPS[j]];
+          const px = p.x * w;
+          const py = p.y * h;
+          ctx.moveTo(px + 7.6, py);
+          ctx.arc(px, py, 7.6, 0, TWO_PI);
+        }
+      }
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 2.3;
+      ctx.stroke();
+
+      // Pass 5: Bright mint knuckle rings
+      ctx.beginPath();
+      for (let i = 0; i < hands.length; i++) {
+        const lm = hands[i].landmarks;
+        if (lm.length < 21) continue;
+        for (let j = 0; j < KNUCKLES.length; j++) {
+          const p = lm[KNUCKLES[j]];
+          const px = p.x * w;
+          const py = p.y * h;
+          ctx.moveTo(px + 5.2, py);
+          ctx.arc(px, py, 5.2, 0, TWO_PI);
+        }
+      }
+      ctx.strokeStyle = '#6ee7b7';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      // Pass 6: Bright inner joint & fingertip core dots
+      ctx.beginPath();
+      for (let i = 0; i < hands.length; i++) {
+        const lm = hands[i].landmarks;
+        if (lm.length < 21) continue;
+        for (let j = 0; j < INNER_JOINTS.length; j++) {
+          const p = lm[INNER_JOINTS[j]];
+          const px = p.x * w;
+          const py = p.y * h;
+          ctx.moveTo(px + 1.9, py);
+          ctx.arc(px, py, 1.9, 0, TWO_PI);
+        }
+        for (let j = 0; j < KNUCKLES.length; j++) {
+          const p = lm[KNUCKLES[j]];
+          const px = p.x * w;
+          const py = p.y * h;
+          ctx.moveTo(px + 2.3, py);
+          ctx.arc(px, py, 2.3, 0, TWO_PI);
+        }
+        for (let j = 0; j < OTHER_TIPS.length; j++) {
+          const p = lm[OTHER_TIPS[j]];
+          const px = p.x * w;
+          const py = p.y * h;
+          ctx.moveTo(px + 4.2, py);
+          ctx.arc(px, py, 4.2, 0, TWO_PI);
+        }
+      }
+      ctx.fillStyle = '#a7f3d0';
+      ctx.fill();
+
+      // Pass 7: Active working fingers (Thumb 4 & Index 8) extra-bold highlight & pinch bridge
+      ctx.beginPath();
+      for (let i = 0; i < hands.length; i++) {
+        const hand = hands[i];
+        const lm = hand.landmarks;
+        if (lm.length < 21) continue;
+        const tr = hand.isPinching ? 10.5 : 8.8;
+        const tx = lm[4].x * w;
+        const ty = lm[4].y * h;
+        ctx.moveTo(tx + tr, ty);
+        ctx.arc(tx, ty, tr, 0, TWO_PI);
+
+        const ir = hand.isPinching ? 11.2 : 9.4;
+        const ix = lm[8].x * w;
+        const iy = lm[8].y * h;
+        ctx.moveTo(ix + ir, iy);
+        ctx.arc(ix, iy, ir, 0, TWO_PI);
+      }
+      ctx.strokeStyle = '#ecfdf5';
+      ctx.lineWidth = 2.8;
+      ctx.stroke();
+
+      ctx.beginPath();
+      for (let i = 0; i < hands.length; i++) {
+        const lm = hands[i].landmarks;
+        if (lm.length < 21) continue;
+        const wx = lm[0].x * w;
+        const wy = lm[0].y * h;
+        ctx.moveTo(wx + 3.4, wy);
+        ctx.arc(wx, wy, 3.4, 0, TWO_PI);
+
+        const tx = lm[4].x * w;
+        const ty = lm[4].y * h;
+        ctx.moveTo(tx + 4.8, ty);
+        ctx.arc(tx, ty, 4.8, 0, TWO_PI);
+
+        const ix = lm[8].x * w;
+        const iy = lm[8].y * h;
+        ctx.moveTo(ix + 5.2, iy);
+        ctx.arc(ix, iy, 5.2, 0, TWO_PI);
+      }
+      ctx.fillStyle = '#ecfdf5';
+      ctx.fill();
+
+      // Pinch contact glow bridge
+      for (let i = 0; i < hands.length; i++) {
+        const hand = hands[i];
+        const lm = hand.landmarks;
+        if (!hand.isPinching || lm.length < 21) continue;
+        const tx = lm[4].x * w;
+        const ty = lm[4].y * h;
+        const ix = lm[8].x * w;
+        const iy = lm[8].y * h;
         ctx.beginPath();
-        ctx.arc(wx, wy, 7.0, 0, Math.PI * 2);
-        ctx.fillStyle = '#09090b';
-        ctx.fill();
-        ctx.strokeStyle = '#34d399';
-        ctx.lineWidth = 2.6;
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(ix, iy);
+        ctx.strokeStyle = 'rgba(236, 253, 245, 0.98)';
+        ctx.lineWidth = 3.6;
         ctx.stroke();
+
+        const mx = (tx + ix) * 0.5;
+        const my = (ty + iy) * 0.5;
         ctx.beginPath();
-        ctx.arc(wx, wy, 3.4, 0, Math.PI * 2);
-        ctx.fillStyle = '#ecfdf5';
-        ctx.fill();
-
-        // Bold crisp joint & knuckle dots on all remaining inner landmarks
-        for (const jIdx of [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19]) {
-          const jx = lm[jIdx].x * w;
-          const jy = lm[jIdx].y * h;
-          const isKnuckle = jIdx === 5 || jIdx === 9 || jIdx === 13 || jIdx === 17;
-          const r = isKnuckle ? 5.2 : 4.2;
-          ctx.beginPath();
-          ctx.arc(jx, jy, r, 0, Math.PI * 2);
-          ctx.fillStyle = '#09090b';
-          ctx.fill();
-          ctx.strokeStyle = isKnuckle ? '#6ee7b7' : '#34d399';
-          ctx.lineWidth = 2.0;
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(jx, jy, r * 0.45, 0, Math.PI * 2);
-          ctx.fillStyle = '#d1fae5';
-          ctx.fill();
-        }
-
-        // Bold visible markers for Middle (12), Ring (16), Pinky (20) fingertips
-        for (const tipIdx of [12, 16, 20]) {
-          const tx = lm[tipIdx].x * w;
-          const ty = lm[tipIdx].y * h;
-          ctx.beginPath();
-          ctx.arc(tx, ty, 7.6, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(9, 9, 11, 0.72)';
-          ctx.fill();
-          ctx.strokeStyle = '#34d399';
-          ctx.lineWidth = 2.5;
-          ctx.stroke();
-
-          ctx.beginPath();
-          ctx.arc(tx, ty, 4.2, 0, Math.PI * 2);
-          ctx.fillStyle = '#a7f3d0';
-          ctx.fill();
-        }
-
-        // Active working fingers: Thumb (4) and Index (8)
-        const thumbX = lm[4].x * w;
-        const thumbY = lm[4].y * h;
-        const indexX = lm[8].x * w;
-        const indexY = lm[8].y * h;
-
-        // Thumb tip extra-bold active marker
-        ctx.beginPath();
-        ctx.arc(thumbX, thumbY, hand.isPinching ? 10.5 : 8.8, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(9, 9, 11, 0.72)';
+        ctx.arc(mx, my, 13.5, 0, TWO_PI);
+        ctx.fillStyle = 'rgba(52, 211, 153, 0.45)';
         ctx.fill();
         ctx.strokeStyle = '#ecfdf5';
-        ctx.lineWidth = 2.8;
+        ctx.lineWidth = 2.0;
         ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(thumbX, thumbY, 4.8, 0, Math.PI * 2);
-        ctx.fillStyle = '#ecfdf5';
-        ctx.fill();
-
-        // Index tip extra-bold active marker
-        ctx.beginPath();
-        ctx.arc(indexX, indexY, hand.isPinching ? 11.2 : 9.4, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(9, 9, 11, 0.72)';
-        ctx.fill();
-        ctx.strokeStyle = hand.isPinching ? '#ecfdf5' : '#6ee7b7';
-        ctx.lineWidth = 3.0;
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(indexX, indexY, 5.2, 0, Math.PI * 2);
-        ctx.fillStyle = '#ecfdf5';
-        ctx.fill();
-
-        // Bold glowing pinch contact bridge when Thumb + Index meet
-        if (hand.isPinching) {
-          ctx.beginPath();
-          ctx.moveTo(thumbX, thumbY);
-          ctx.lineTo(indexX, indexY);
-          ctx.strokeStyle = 'rgba(236, 253, 245, 0.98)';
-          ctx.lineWidth = 3.6;
-          ctx.stroke();
-
-          const mx = (thumbX + indexX) * 0.5;
-          const my = (thumbY + indexY) * 0.5;
-          ctx.beginPath();
-          ctx.arc(mx, my, 13.5, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(52, 211, 153, 0.45)';
-          ctx.fill();
-          ctx.strokeStyle = '#ecfdf5';
-          ctx.lineWidth = 2.0;
-          ctx.stroke();
-        }
-        ctx.restore();
       }
 
-      // Draw crisp dashed emerald bridge whenever BOTH hands pinch (zoom/rotate!)
+      // Dashed emerald bridge whenever BOTH hands pinch (zoom/rotate!)
       if (hands.length >= 2) {
         const lHand = hands[0];
         const rHand = hands[1];
-        if (lHand.landmarks.length >= 21 && rHand.landmarks.length >= 21) {
-          if (lHand.isPinching && rHand.isPinching) {
-            const lx = ((lHand.thumbTip.x + lHand.indexTip.x) * 0.5) * w;
-            const ly = ((lHand.thumbTip.y + lHand.indexTip.y) * 0.5) * h;
-            const rx = ((rHand.thumbTip.x + rHand.indexTip.x) * 0.5) * w;
-            const ry = ((rHand.thumbTip.y + rHand.indexTip.y) * 0.5) * h;
-            ctx.save();
-            ctx.setLineDash([6, 6]);
-            ctx.beginPath();
-            ctx.moveTo(lx, ly);
-            ctx.lineTo(rx, ry);
-            ctx.strokeStyle = 'rgba(110, 231, 183, 0.72)';
-            ctx.lineWidth = 2.2;
-            ctx.stroke();
-            ctx.restore();
-          }
+        if (
+          lHand.landmarks.length >= 21 &&
+          rHand.landmarks.length >= 21 &&
+          lHand.isPinching &&
+          rHand.isPinching
+        ) {
+          const lx = (lHand.thumbTip.x + lHand.indexTip.x) * 0.5 * w;
+          const ly = (lHand.thumbTip.y + lHand.indexTip.y) * 0.5 * h;
+          const rx = (rHand.thumbTip.x + rHand.indexTip.x) * 0.5 * w;
+          const ry = (rHand.thumbTip.y + rHand.indexTip.y) * 0.5 * h;
+          ctx.setLineDash([6, 6]);
+          ctx.beginPath();
+          ctx.moveTo(lx, ly);
+          ctx.lineTo(rx, ry);
+          ctx.strokeStyle = 'rgba(110, 231, 183, 0.72)';
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+          ctx.setLineDash([]);
         }
       }
 
-      // Draw crisp circular Dwell-Click progress ring around index tip when pointing at any button!
+      // Crisp circular Dwell-Click progress ring around active fingertip when pointing at any button
       if (hoveredBtn && dwellProgress > 0.04) {
-        ctx.save();
         ctx.beginPath();
-        ctx.arc(cursorX, cursorY, 18, 0, Math.PI * 2);
+        ctx.arc(cursorX, cursorY, 18, 0, TWO_PI);
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
         ctx.lineWidth = 2.6;
         ctx.stroke();
@@ -436,13 +595,11 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
           cursorY,
           18,
           -Math.PI / 2,
-          -Math.PI / 2 + dwellProgress * Math.PI * 2
+          -Math.PI / 2 + dwellProgress * TWO_PI
         );
         ctx.strokeStyle = '#34d399';
         ctx.lineWidth = 3.2;
-        ctx.lineCap = 'round';
         ctx.stroke();
-        ctx.restore();
       }
     };
 
@@ -457,7 +614,7 @@ export const HandOverlayCanvas: React.FC<HandOverlayCanvasProps> = ({
   return (
     <canvas
       ref={canvasRef}
-      className="fixed inset-0 z-50 pointer-events-none"
+      className="fixed inset-0 z-50 pointer-events-none will-change-transform [transform:translateZ(0)]"
       aria-hidden="true"
     />
   );

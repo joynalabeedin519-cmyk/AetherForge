@@ -19,6 +19,7 @@ interface GuitarString {
 interface AirGuitarViewProps {
   handsRef: React.MutableRefObject<HandFrame[]>;
   airCursorRef: React.MutableRefObject<AirCursorState>;
+  onDetectFrame?: (now: number) => void;
   resetSignal: number;
 }
 
@@ -57,6 +58,7 @@ function pointToSegDist(px: number, py: number, ax: number, ay: number, bx: numb
 export const AirGuitarView: React.FC<AirGuitarViewProps> = ({
   handsRef,
   airCursorRef,
+  onDetectFrame,
   resetSignal,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -137,23 +139,28 @@ export const AirGuitarView: React.FC<AirGuitarViewProps> = ({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx =
+      canvas.getContext('2d', { desynchronized: true }) || canvas.getContext('2d');
     if (!ctx) return;
 
     let rafId = 0;
     let lastTime = performance.now();
+    let viewW = window.innerWidth;
+    let viewH = window.innerHeight;
 
     const resize = () => {
-      const maxDpr = window.innerWidth < 900 ? 1.35 : 1.75;
+      viewW = window.innerWidth;
+      viewH = window.innerHeight;
+      const maxDpr = viewW < 900 ? 1.35 : 1.75;
       const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-      canvas.width = Math.floor(window.innerWidth * dpr);
-      canvas.height = Math.floor(window.innerHeight * dpr);
-      canvas.style.width = `${window.innerWidth}px`;
-      canvas.style.height = `${window.innerHeight}px`;
+      canvas.width = Math.floor(viewW * dpr);
+      canvas.height = Math.floor(viewH * dpr);
+      canvas.style.width = `${viewW}px`;
+      canvas.style.height = `${viewH}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
     resize();
-    window.addEventListener('resize', resize);
+    window.addEventListener('resize', resize, { passive: true });
 
     const drawSingleString = (
       s: GuitarString,
@@ -230,11 +237,12 @@ export const AirGuitarView: React.FC<AirGuitarViewProps> = ({
 
     const loop = (now: number) => {
       rafId = requestAnimationFrame(loop);
+      if (onDetectFrame) onDetectFrame(now);
       const dt = Math.min(0.04, Math.max(0.004, (now - lastTime) / 1000));
       lastTime = now;
 
-      const w = window.innerWidth;
-      const h = window.innerHeight;
+      const w = viewW;
+      const h = viewH;
       ctx.clearRect(0, 0, w, h);
 
       const hands = handsRef.current.filter((hf) => !hf.isDemo);
