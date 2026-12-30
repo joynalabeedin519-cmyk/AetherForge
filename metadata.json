@@ -1,5 +1,5 @@
 {
-  "name": "AetherForge Studio",
+  "name": "AirPulse Studio",
   "description": "Webcam-based hand-tracking interactive studio featuring Air Guitar, JARVIS 3D Draw, and Air Fight Arena.",
   "requestFramePermissions": ["camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

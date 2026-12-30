@@ -296,7 +296,7 @@ export default function App() {
       {/* Top-Left Minimal Wordmark */}
       <div className="fixed top-4 left-5 z-40 pointer-events-none hidden md:flex items-center">
         <span className="text-[15px] font-medium tracking-tight text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)] whitespace-nowrap">
-          AetherForge Studio
+          AirPulse Studio
         </span>
       </div>
 
@@ -407,7 +407,7 @@ export default function App() {
               <div>
                 <p className="text-zinc-100 font-medium mb-0.5">2. No Recording or Storage</p>
                 <p>
-                  AetherForge Studio does not record, save, or upload any video, photos, audio, or
+                  AirPulse Studio does not record, save, or upload any video, photos, audio, or
                   3D drawings to any server or database.
                 </p>
               </div>

@@ -558,7 +558,7 @@ export const JarvisDrawView: React.FC<JarvisDrawViewProps> = ({
     const url = renderer.domElement.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    a.download = `aetherforge-3d-${Date.now()}.png`;
+    a.download = `airpulse-3d-${Date.now()}.png`;
     a.click();
   };
 
