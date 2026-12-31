@@ -144,7 +144,6 @@ export class SharedHandTracker {
 
   public async init(): Promise<boolean> {
     if (this.isReady) return true;
-    if (this.failed) return false;
     if (this.initPromise) return this.initPromise;
 
     const wasmUrls = [
@@ -174,6 +173,7 @@ export class SharedHandTracker {
             });
             this.delegate = delegate;
             this.isReady = true;
+            this.failed = false;
             return true;
           } catch {
             // Try next delegate / wasm version gracefully
@@ -181,6 +181,7 @@ export class SharedHandTracker {
         }
       }
       this.failed = true;
+      this.initPromise = null;
       return false;
     })();
 

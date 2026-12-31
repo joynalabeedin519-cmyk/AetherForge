@@ -26,6 +26,7 @@ export default function App() {
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [resetSignal] = useState(0);
   const [cameraBusy, setCameraBusy] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
 
   const [settings, setSettings] = useState<StudioSettings>({
     cameraEnabled: false,
@@ -38,6 +39,7 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const trackerRef = useRef<SharedHandTracker | null>(null);
+  const startInFlightRef = useRef<boolean>(false);
   const videoSeqRef = useRef<number>(-1);
   const rvfcIdRef = useRef<number | null>(null);
   const handsRef = useRef<HandFrame[]>([]);
@@ -95,34 +97,70 @@ export default function App() {
   }, [cancelVideoFrameLoop]);
 
   const startCamera = useCallback(async () => {
-    if (!navigator.mediaDevices?.getUserMedia) {
+    if (startInFlightRef.current) return;
+
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Open this link in Chrome or Safari over HTTPS to allow camera access.');
       setSettings((prev) => ({ ...prev, cameraEnabled: false }));
       return;
     }
 
+    startInFlightRef.current = true;
     setCameraBusy(true);
+    setCameraError(null);
+
     try {
-      // Warm up MediaPipe WASM/model IN PARALLEL with camera permission & stream startup!
-      if (!trackerRef.current) {
-        trackerRef.current = new SharedHandTracker();
+      // Stop any stale tracks cleanly before opening a fresh stream
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
       }
-      trackerRef.current.setViewportSize(window.innerWidth, window.innerHeight);
-      const initPromise = trackerRef.current.init();
 
       const isMobile =
         /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth < 900;
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: 'user',
-          width: { ideal: isMobile ? 384 : 640, max: isMobile ? 640 : 1280 },
-          height: { ideal: isMobile ? 288 : 480, max: isMobile ? 480 : 720 },
-          frameRate: { ideal: 60, min: 24 },
+
+      // Progressive fallback ladder: NEVER fail with OverconstrainedError on any phone or PC webcam!
+      const constraintAttempts: MediaStreamConstraints[] = [
+        {
+          video: {
+            facingMode: 'user',
+            width: { ideal: isMobile ? 480 : 640 },
+            height: { ideal: isMobile ? 360 : 480 },
+            frameRate: { ideal: 30 },
+          },
+          audio: false,
         },
-        audio: false,
-      });
+        { video: { facingMode: 'user' }, audio: false },
+        { video: true, audio: false },
+      ];
+
+      let stream: MediaStream | null = null;
+      let lastErr: unknown = null;
+
+      for (const constraints of constraintAttempts) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+          break;
+        } catch (err) {
+          lastErr = err;
+          const name = (err as { name?: string })?.name || '';
+          if (
+            name === 'NotAllowedError' ||
+            name === 'PermissionDeniedError' ||
+            name === 'SecurityError'
+          ) {
+            break;
+          }
+        }
+      }
+
+      if (!stream) {
+        throw lastErr || new Error('Camera unavailable');
+      }
+
       streamRef.current = stream;
 
-      // Hint continuous autofocus / auto-exposure / white-balance on supported mobile cameras
+      // Hint continuous autofocus / auto-exposure / white-balance on supported mobile cameras (non-blocking)
       const track = stream.getVideoTracks()[0];
       if (track && typeof track.getCapabilities === 'function') {
         try {
@@ -136,9 +174,9 @@ export default function App() {
           if (caps.exposureMode?.includes('continuous')) advanced.exposureMode = 'continuous';
           if (caps.whiteBalanceMode?.includes('continuous')) advanced.whiteBalanceMode = 'continuous';
           if (Object.keys(advanced).length > 0) {
-            await track.applyConstraints({
-              advanced: [advanced as MediaTrackConstraintSet],
-            });
+            track
+              .applyConstraints({ advanced: [advanced as MediaTrackConstraintSet] })
+              .catch(() => {});
           }
         } catch {
           // Ignore unsupported camera constraints gracefully
@@ -148,9 +186,33 @@ export default function App() {
       const vid = videoRef.current as (HTMLVideoElement & {
         requestVideoFrameCallback?: (cb: (now: number, metadata: { presentedFrames?: number }) => void) => number;
       }) | null;
+
       if (vid) {
+        // Explicit DOM properties required by iOS Safari & Android in-app WebViews
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.setAttribute('playsinline', '');
+        vid.setAttribute('webkit-playsinline', '');
         vid.srcObject = stream;
-        await vid.play();
+
+        if (vid.readyState < 1) {
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              vid.removeEventListener('loadedmetadata', done);
+              resolve();
+            };
+            vid.addEventListener('loadedmetadata', done, { once: true });
+            window.setTimeout(done, 1500);
+          });
+        }
+
+        try {
+          await vid.play();
+        } catch {
+          // Stream stays attached; retry play silently on next gesture if mobile autoplay held it
+        }
+
+        cancelVideoFrameLoop();
         if (typeof vid.requestVideoFrameCallback === 'function') {
           let seq = 0;
           const onVideoFrame = () => {
@@ -164,26 +226,73 @@ export default function App() {
         }
       }
 
-      await initPromise;
-      trackerRef.current.resetFrameCache();
+      // Show live selfie camera IMMEDIATELY without waiting for MediaPipe CDN download!
+      setCameraError(null);
       setSettings((prev) => ({ ...prev, cameraEnabled: true }));
-    } catch {
+
+      // Initialize hand tracker asynchronously in the background (resets cache as soon as ready)
+      if (!trackerRef.current) {
+        trackerRef.current = new SharedHandTracker();
+      }
+      trackerRef.current.setViewportSize(window.innerWidth, window.innerHeight);
+      trackerRef.current
+        .init()
+        .then((ok) => {
+          if (ok) trackerRef.current?.resetFrameCache();
+        })
+        .catch(() => {});
+    } catch (err) {
       stopCamera();
+      const name = (err as { name?: string })?.name || '';
+      let msg = 'Could not start camera. Tap Enable Camera to try again.';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        msg =
+          'Camera permission is blocked. Tap the lock icon in your browser address bar, allow Camera, then open in Chrome or Safari.';
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        msg = 'No camera was found on this device.';
+      } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+        msg = 'Camera is being used by another app. Close it and tap Enable Camera.';
+      } else if (name === 'SecurityError') {
+        msg = 'Camera access was blocked by this browser. Open this link in Chrome or Safari.';
+      }
+      setCameraError(msg);
       setSettings((prev) => ({ ...prev, cameraEnabled: false }));
     } finally {
+      startInFlightRef.current = false;
       setCameraBusy(false);
     }
-  }, [stopCamera]);
+  }, [cancelVideoFrameLoop, stopCamera]);
 
   const toggleCamera = useCallback(async () => {
     audioEngine.unlock();
     if (settingsRef.current.cameraEnabled) {
       stopCamera();
+      setCameraError(null);
       setSettings((prev) => ({ ...prev, cameraEnabled: false }));
       return;
     }
     await startCamera();
   }, [startCamera, stopCamera]);
+
+  // Auto-start camera if permission transitions to granted in browser settings
+  useEffect(() => {
+    let status: PermissionStatus | null = null;
+    if (!navigator.permissions?.query) return;
+    navigator.permissions
+      .query({ name: 'camera' as PermissionName })
+      .then((res) => {
+        status = res;
+        res.onchange = () => {
+          if (res.state === 'granted' && !settingsRef.current.cameraEnabled) {
+            startCamera();
+          }
+        };
+      })
+      .catch(() => {});
+    return () => {
+      if (status) status.onchange = null;
+    };
+  }, [startCamera]);
 
   // Keep tracker viewport transform size cached (no per-frame innerWidth/innerHeight reads)
   useEffect(() => {
@@ -238,7 +347,7 @@ export default function App() {
 
       {/* Camera Required Gate — cannot interact without real selfie camera enabled */}
       {!settings.cameraEnabled && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#09090b]">
+        <div className="fixed inset-0 z-30 flex flex-col items-center justify-center gap-4 px-6 bg-[#09090b]">
           <button
             type="button"
             disabled={cameraBusy}
@@ -248,6 +357,11 @@ export default function App() {
             <Camera className="w-4 h-4" />
             {cameraBusy ? 'Starting Camera…' : 'Enable Camera'}
           </button>
+          {cameraError && (
+            <p className="max-w-xs text-center text-xs leading-relaxed text-zinc-300">
+              {cameraError}
+            </p>
+          )}
         </div>
       )}
 
